@@ -34,6 +34,10 @@
   withTensorboard ? false,
   MPISupport ? false,
   mpi,
+  # c10d's UCC process group (ProcessGroupUCC)
+  uccSupport ? false,
+  ucc,
+  ucx,
   buildDocs ? false,
   targetPackages,
 
@@ -258,6 +262,8 @@ let
   brokenConditions = attrsets.filterAttrs (_: cond: cond) {
     "CUDA and ROCm are mutually exclusive" = cudaSupport && rocmSupport;
     "CUDA is not targeting Linux" = cudaSupport && !stdenv.hostPlatform.isLinux;
+    "UCC is not available on the host platform" =
+      uccSupport && !lib.meta.availableOn stdenv.hostPlatform ucc;
     "Unsupported CUDA version" =
       cudaSupport
       && !(builtins.elem cudaPackages.cudaMajorVersion [
@@ -456,6 +462,19 @@ buildPythonPackage.override { inherit stdenv; } (finalAttrs: {
     + lib.optionalString cudaSupport ''
       rm cmake/Modules/FindCUDAToolkit.cmake
     ''
+    # NVSHMEM 3.9 moved host/nvshmem{,x}_api.h to c_api/.
+    # Use nvshmem_host.h instead, which exists since NVSHMEM 3.3.9.
+    + lib.optionalString withNvshmem ''
+      for f in torch/csrc/distributed/c10d/symm_mem/{NVSHMEMSymmetricMemory.cpp,nvshmem_team_manager.hpp}; do
+        substituteInPlace "$f" \
+          --replace-fail \
+            "#include <host/nvshmem_api.h>" \
+            "#include <nvshmem_host.h>" \
+          --replace-fail \
+            "#include <host/nvshmemx_api.h>" \
+            ""
+      done
+    ''
     # Otherwise, torch compile will fail at runtime if openmp is not available
     #   torch._inductor.exc.InductorError: CppCompileError: C++ compile error
     #   fatal error: 'omp.h' file not found
@@ -571,13 +590,15 @@ buildPythonPackage.override { inherit stdenv; } (finalAttrs: {
   // lib.optionalAttrs vulkanSupport {
     VULKAN_SDK = shaderc.bin;
   }
+  // lib.optionalAttrs uccSupport {
+    # cmake/External/ucc.cmake only supports a system UCC.
+    USE_UCC = setBool true;
+    USE_SYSTEM_UCC = setBool true;
+  }
   // lib.optionalAttrs rocmSupport {
     AOTRITON_INSTALLED_PREFIX = "${rocmPackages.aotriton}";
     # Don't copy AOTriton to output, load from AOTriton package
     BUILD_AOTRITON_INTO_WHEEL = false;
-    # Broken HIP flag setup, fails to compile due to not finding rocthrust
-    # Only supports gfx942 so let's turn it off for now
-    USE_FBGEMM_GENAI = setBool false;
   };
 
   cmakeFlags = [
@@ -690,6 +711,10 @@ buildPythonPackage.override { inherit stdenv; } (finalAttrs: {
   ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_26 ]
   ++ lib.optionals tritonSupport [ _tritonEffective ]
   ++ lib.optionals MPISupport [ mpi ]
+  ++ lib.optionals uccSupport [
+    ucc
+    ucx
+  ]
   ++ lib.optionals rocmSupport [
     rocmtoolkit_joined
     rocmPackages.clr # Added separately so setup hook applies
@@ -720,7 +745,13 @@ buildPythonPackage.override { inherit stdenv; } (finalAttrs: {
   ];
 
   propagatedCxxBuildInputs =
-    [ ] ++ lib.optionals MPISupport [ mpi ] ++ lib.optionals rocmSupport [ rocmtoolkit_joined ];
+    [ ]
+    ++ lib.optionals MPISupport [ mpi ]
+    ++ lib.optionals uccSupport [
+      ucc
+      ucx
+    ]
+    ++ lib.optionals rocmSupport [ rocmtoolkit_joined ];
 
   # Tests take a long time and may be flaky, so just sanity-check imports
   doCheck = false;
